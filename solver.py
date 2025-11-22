@@ -1,8 +1,10 @@
 # =============================================================================
 # FILE: solver.py
 # DESCRIPTION: The core OR-Tools logic.
-# UPDATED: Added an objective function to "pack" classes to the
-#          start of the day and leave free slots at the end.
+# UPDATED: Added complex consecutive constraints:
+#          - HARD RULE: Max 3 consecutive classes.
+#          - SOFT RULE: Minimize isolated (1-slot) classes.
+#          - SOFT RULE: Pack classes to the start of the day.
 # =============================================================================
 
 from ortools.sat.python import cp_model
@@ -10,9 +12,8 @@ import json
 
 def solve_timetable(constraints):
     """
-    Solves the timetable problem using Google's OR-Tools.
-    MODIFIED: This function now uses per-course slot requirements
-    AND minimizes gaps by packing classes to the start of the day.
+    Solves the timetable problem using Google's OR-Tools with complex
+    consecutive constraints.
     """
     
     # --- 1. Unpack Data from Constraints ---
@@ -27,7 +28,6 @@ def solve_timetable(constraints):
         all_days = range(num_days)
         all_slots = range(num_slots_per_day)
         
-        # Get the real names and data for mapping
         days = constraints['days']
         slots = constraints['slots']
         courses = constraints['courses'] 
@@ -49,7 +49,7 @@ def solve_timetable(constraints):
     # --- 2. Create the Model ---
     model = cp_model.CpModel()
 
-    # --- 3. Create the Variables ---
+    # --- 3. Create the Core Variables ---
     timetable = {}
     for s in all_sections:
         for c in all_courses:
@@ -58,10 +58,53 @@ def solve_timetable(constraints):
                     var_name = f"S{s}_C{c}_D{d}_Slot{sl}"
                     timetable[(s, c, d, sl)] = model.NewBoolVar(var_name)
 
-    # --- 4. Define the Hard Constraints ---
+    # --- 4. Create Helper Variables (NEW) ---
+    # is_class_scheduled[s, d, sl] is true if section 's' has ANY class
+    # on day 'd' at slot 'sl'. This makes consecutive constraints easier.
+    is_class_scheduled = {}
+    for s in all_sections:
+        for d in all_days:
+            for sl in all_slots:
+                is_class_scheduled[s, d, sl] = model.NewBoolVar(f"is_class_s{s}_d{d}_sl{sl}")
+                # Link this helper to the main timetable variables
+                model.Add(
+                    is_class_scheduled[s, d, sl] == sum(timetable[(s, c, d, sl)] for c in all_courses)
+                )
 
-    # C1: Each section must attend exactly 'slots_per_week'
-    #     sessions for each specific course.
+    # is_isolated[s, d, sl] is true if a class is scheduled at this slot,
+    # but not in the slots immediately before or after.
+    is_isolated = {}
+    for s in all_sections:
+        for d in all_days:
+            for sl in all_slots:
+                is_isolated[s, d, sl] = model.NewBoolVar(f"is_isolated_s{s}_d{d}_sl{sl}")
+                
+                # Define the conditions for being "isolated"
+                conditions = [is_class_scheduled[s, d, sl]]
+                
+                # Check slot before
+                if sl > 0:
+                    conditions.append(is_class_scheduled[s, d, sl - 1].Not())
+                
+                # Check slot after
+                if sl < num_slots_per_day - 1:
+                    conditions.append(is_class_scheduled[s, d, sl + 1].Not())
+                
+                # A class is isolated if all these conditions are true.
+                # model.AddBoolAnd(conditions) implies is_isolated[s, d, sl]
+                model.AddBoolAnd(conditions).OnlyEnforceIf(is_isolated[s, d, sl])
+                
+                # We also need the reverse: if isolated, all conditions must be true
+                model.AddImplication(is_isolated[s, d, sl], is_class_scheduled[s, d, sl])
+                if sl > 0:
+                    model.AddImplication(is_isolated[s, d, sl], is_class_scheduled[s, d, sl - 1].Not())
+                if sl < num_slots_per_day - 1:
+                    model.AddImplication(is_isolated[s, d, sl], is_class_scheduled[s, d, sl + 1].Not())
+
+
+    # --- 5. Define the Hard Constraints ---
+
+    # C1: Each section must attend exactly 'slots_per_week' sessions for each course.
     for s in all_sections:
         for c_idx, c_data in enumerate(courses):
             required_slots = c_data['slots_per_week']
@@ -70,6 +113,7 @@ def solve_timetable(constraints):
             )
 
     # C2: At any given time slot, a section can only be in one class.
+    # (This is already guaranteed by our 'is_class_scheduled' helper, but we keep it for clarity)
     for s in all_sections:
         for d in all_days:
             for sl in all_slots:
@@ -86,32 +130,48 @@ def solve_timetable(constraints):
                 model.Add(
                     sum(timetable[(s, c_idx, d, sl)] for s in all_sections) <= lecturer_count
                 )
-
-    # --- 5. Define the Objective (NEW) ---
-    # This is the "soft constraint" to push classes to the start of the day.
-    # We assign a "cost" to each slot (slot 0 costs 0, slot 1 costs 1, etc.)
-    # The solver will try to find a valid solution with the minimum total cost.
-    # This naturally "packs" all classes to the earliest possible slots.
     
-    objective_terms = []
+    # C4: (NEW) Max 3 consecutive classes.
+    # We do this by checking every "window" of 4 slots. The sum of
+    # classes in any 4-slot window cannot be greater than 3.
     for s in all_sections:
-        for c in all_courses:
-            for d in all_days:
-                for sl in all_slots:
-                    # Add (variable * cost) to the terms
-                    # The cost is 'sl' (the slot index)
-                    objective_terms.append(timetable[(s, c, d, sl)] * sl)
+        for d in all_days:
+            # Iterate through all possible start-of-window slots
+            for sl in range(num_slots_per_day - 3): # (e.g., if 8 slots, 0,1,2,3,4)
+                window = [is_class_scheduled[s, d, sl + i] for i in range(4)]
+                model.Add(sum(window) <= 3)
+
+
+    # --- 6. Define the Objective (NEW) ---
+    # This combines both soft constraints.
+    # We assign a "cost" to each slot.
     
-    # We're minimizing the sum of all slot indices where a class is scheduled.
+    # We want to MINIMIZE this total cost.
+    objective_terms = []
+    
+    for s in all_sections:
+        for d in all_days:
+            for sl in all_slots:
+                # 1. Low cost for packing:
+                #    Cost 'sl' for any class in this slot.
+                #    Pushes classes to earlier (lower 'sl') slots.
+                objective_terms.append(is_class_scheduled[s, d, sl] * sl)
+                
+                # 2. High cost for isolation:
+                #    Add a big penalty if this class is isolated.
+                #    This makes the solver prioritize avoiding this.
+                objective_terms.append(is_isolated[s, d, sl] * 1000) # High penalty
+    
     model.Minimize(sum(objective_terms))
 
 
-    # --- 6. Create the Solver and Solve ---
+    # --- 7. Create the Solver and Solve ---
     solver = cp_model.CpSolver()
-    # We are no longer just finding *a* solution, we're finding the *optimal* one.
+    # Give the solver a bit more time if needed, as this is complex
+    solver.parameters.max_time_in_seconds = 30.0 
     status = solver.Solve(model) 
 
-    # --- 7. Process the Results ---
+    # --- 8. Process the Results ---
     if status == cp_model.OPTIMAL or status == cp_model.FEASIBLE:
         print("OR-Tools Solution Found (and optimized)!")
         
@@ -126,7 +186,7 @@ def solve_timetable(constraints):
                     found_class = "---"
                     for c_idx, c_data in enumerate(courses):
                         if solver.Value(timetable[(s_idx, c_idx, d_idx, sl_idx)]) == 1:
-                            found_class = c_data['code'] # Use course code
+                            found_class = c_data['code']
                             break
                     day_row.append(found_class)
                 section_timetable.append(day_row)

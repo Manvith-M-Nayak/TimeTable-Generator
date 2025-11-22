@@ -6,8 +6,13 @@
     <title>Timetable Generator</title>
     <style>
         body { font-family: Arial, sans-serif; margin: 20px; }
+        /* --- NEW: Style for nav bar --- */
+        nav { display: flex; justify-content: space-between; align-items: center; background: #f4f4f4; padding: 10px; border-radius: 5px; margin-bottom: 20px;}
+        nav a { margin-right: 20px; }
+        nav .user-info { font-size: 0.9em; color: #333; }
+        nav .user-info a { margin-left: 10px; color: #dc3545; }
+        /* --- End new style --- */
         h1, h2 { color: #333; }
-        a { margin-right: 20px; }
         #controls { margin-bottom: 20px; padding: 15px; background: #f4f4f4; border-radius: 8px; }
         #results { margin-top: 20px; }
         .timetable-container { margin-bottom: 30px; }
@@ -20,11 +25,19 @@
 </head>
 <body>
     <h1>Timetable Generator</h1>
-    <nav>
-        <a href="/">Generate Timetable</a>
-        <a href="/data-entry">Add Data (Courses, Sections, etc.)</a>
-    </nav>
 
+    <nav>
+        <div>
+            <a href="/">Generate Timetable</a>
+            <a href="/data-entry">Add Data (Courses, Sections, etc.)</a>
+        </div>
+        <div class="user-info">
+            {% if session.logged_in %}
+                Welcome, <strong>{{ session.username }}</strong>!
+                <a href="/logout">Logout</a>
+            {% endif %}
+        </div>
+    </nav>
     <div id="controls">
         <h2>Generate Timetable</h2>
         <label for="dept-select">Select Department:</label>
@@ -40,7 +53,7 @@
     </div>
 
     <div id="results">
-        </div>
+    </div>
 
     <script>
         document.getElementById('generate-btn').addEventListener('click', async () => {
@@ -50,7 +63,6 @@
                 return;
             }
 
-            // Show loader and clear old results
             document.getElementById('loader').style.display = 'block';
             document.getElementById('error').textContent = '';
             document.getElementById('results').innerHTML = '';
@@ -67,7 +79,13 @@
                 if (data.success) {
                     displayTimetables(data.timetables);
                 } else {
-                    document.getElementById('error').textContent = `Error: ${data.error}`;
+                    // --- NEW: Check for unauthorized error ---
+                    if (response.status === 401) {
+                         document.getElementById('error').textContent = `Error: ${data.error}. Please log in again.`;
+                         setTimeout(() => window.location.href = '/login', 2000);
+                    } else {
+                        document.getElementById('error').textContent = `Error: ${data.error}`;
+                    }
                 }
 
             } catch (err) {
@@ -79,12 +97,11 @@
 
         function displayTimetables(timetables) {
             const resultsDiv = document.getElementById('results');
-            resultsDiv.innerHTML = ''; // Clear previous
+            resultsDiv.innerHTML = ''; 
 
             for (const sectionName of Object.keys(timetables)) {
                 const tt_data = timetables[sectionName];
                 
-                // Create container
                 const container = document.createElement('div');
                 container.className = 'timetable-container';
                 
@@ -92,10 +109,8 @@
                 title.textContent = `Timetable for ${sectionName}`;
                 container.appendChild(title);
 
-                // Create table
                 const table = document.createElement('table');
                 
-                // Create header row (Days)
                 const thead = document.createElement('thead');
                 let headerRow = '<tr><th>Slot</th>';
                 for (const day of tt_data.days) {
@@ -105,7 +120,6 @@
                 thead.innerHTML = headerRow;
                 table.appendChild(thead);
 
-                // Create body rows (Slots + Grid)
                 const tbody = document.createElement('tbody');
                 for (let i = 0; i < tt_data.slots.length; i++) {
                     const slotName = tt_data.slots[i];

@@ -1,27 +1,29 @@
 # =============================================================================
 # FILE: app.py
 # DESCRIPTION: The main Flask web server and API.
-# UPDATED: Handles 'slots_per_week' for courses in all CRUD
-#          operations and timetable generation.
+# UPDATED: Added print statements to the login route for debugging.
 # =============================================================================
 
 import json
-from flask import Flask, render_template, request, jsonify
+from flask import (
+    Flask, render_template, request, jsonify,
+    session, redirect, url_for, flash
+)
 import mysql.connector
 from mysql.connector import Error
-from solver import solve_timetable # Import your modified solver
+from solver import solve_timetable
+from functools import wraps
 
 app = Flask(__name__)
 
-# ---
-# DATABASE CONFIGURATION
-# !!! UPDATE with your MySQL credentials !!!
-# ---
+# --- NEW: SECRET_KEY is required for sessions ---
+app.secret_key = 'a_very_insecure_default_key'
+
 DB_CONFIG = {
     'host': 'localhost',
-    'database': 'timetable_db', # The database you created
+    'database': 'timetable_db',
     'user': 'root',
-    'password': 'root' 
+    'password': 'root'  
 }
 
 def create_db_connection():
@@ -39,8 +41,7 @@ def db_query(query, args=None, fetch_all=True):
     if conn is None:
         return None
     
-    # buffered=True is important for running multiple queries on one connection
-    cursor = conn.cursor(dictionary=True, buffered=True) 
+    cursor = conn.cursor(dictionary=True, buffered=True)  
     try:
         cursor.execute(query, args)
         
@@ -49,9 +50,9 @@ def db_query(query, args=None, fetch_all=True):
 
         if is_select_query or (is_call_query and fetch_all):
              if fetch_all:
-                result = cursor.fetchall()
+                 result = cursor.fetchall()
              else:
-                result = cursor.fetchone()
+                 result = cursor.fetchone()
         else:
             result = None
             
@@ -61,27 +62,99 @@ def db_query(query, args=None, fetch_all=True):
         return result
     except Error as e:
         print(f"Query Error: {e}")
-        conn.rollback() 
+        conn.rollback()  
         return None
     finally:
         cursor.close()
         conn.close()
 
 # =============================================================================
-# HTML PAGE ROUTES
+# --- NEW: AUTHENTICATION DECORATORS ---
+# =============================================================================
+
+def login_required(f):
+    """
+    Decorator to protect HTML page routes.
+    Redirects to login page if user is not in session.
+    """
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if 'logged_in' not in session:
+            flash("You must be logged in to view this page.", "error")
+            return redirect(url_for('login', next=request.url))
+        return f(*args, **kwargs)
+    return decorated_function
+
+def api_login_required(f):
+    """
+    Decorator to protect API routes.
+    Returns a 401 JSON error if user is not in session.
+    """
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if 'logged_in' not in session:
+            return jsonify({"success": False, "error": "Unauthorized. Please log in."}), 401
+        return f(*args, **kwargs)
+    return decorated_function
+
+# =============================================================================
+# --- AUTHENTICATION ROUTES (LOGIN/LOGOUT) ---
+# =============================================================================
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    """Handles user login."""
+    if request.method == 'POST':
+        username = request.form['username']
+        password = request.form['password']
+
+        # --- MODIFIED: Added print statements for debugging ---
+        print(f"--- Login attempt ---")
+        print(f"Username received: '{username}'")
+        print(f"Password received: '{password}'")
+        # ----------------------------------------------------
+
+        # --- HARDCODED LOGIN CHECK ---
+        if username == 'admin' and password == 'password':
+            print("Login SUCCESSFUL. Redirecting...")
+            session['logged_in'] = True
+            session['username'] = username
+            
+            next_page = request.args.get('next')
+            return redirect(next_page or url_for('index'))
+        else:
+            print("Login FAILED. Re-rendering login page.")
+            flash('Invalid username or password')
+            return render_template('login.html')
+
+    # Show login page for GET request
+    return render_template('login.html')
+
+
+@app.route('/logout')
+def logout():
+    """Logs the user out by clearing the session."""
+    session.clear()
+    flash('You have been logged out.')
+    return redirect(url_for('login'))
+
+# =============================================================================
+# HTML PAGE ROUTES (NOW PROTECTED)
 # =============================================================================
 
 @app.route('/')
+@login_required
 def index():
     """Serves the main page (index.html)."""
-    departments = db_query("SELECT * FROM Department ORDER BY dept_name")
+    # --- FIXED: Changed 'Department' to 'DEPT' to match your new SQL schema ---
+    departments = db_query("SELECT * FROM DEPT ORDER BY dept_name")
     return render_template('index.html', departments=departments)
 
 @app.route('/data-entry')
+@login_required
 def data_entry_page():
     """Serves the data entry page (data_entry.html)."""
     departments = db_query("SELECT * FROM Department")
-    # UPDATED: Select 'slots_per_week'
     courses = db_query("SELECT c.*, d.dept_name FROM Course c JOIN Department d ON c.dept_id = d.dept_id")
     sections = db_query("SELECT s.*, d.dept_name FROM Section s JOIN Department d ON s.dept_id = d.dept_id")
     days = db_query("SELECT * FROM Day ORDER BY day_id")
@@ -95,10 +168,11 @@ def data_entry_page():
                            slots=slots)
 
 # =============================================================================
-# API ENDPOINTS (Called by JavaScript)
+# API ENDPOINTS (NOW PROTECTED)
 # =============================================================================
 
 @app.route('/api/generate-timetable', methods=['POST'])
+@api_login_required
 def generate_timetable_api():
     """
     The main API endpoint. Takes a department ID, fetches all data,
@@ -114,7 +188,6 @@ def generate_timetable_api():
 
         # 1. Fetch all data
         sections_db = db_query("SELECT section_id, section_name FROM Section WHERE dept_id = %s", (dept_id,))
-        # UPDATED: Fetch 'slots_per_week' - THIS FIXES YOUR KEYERROR
         courses_db = db_query("SELECT course_id, course_code, available_lecturers, slots_per_week FROM Course WHERE dept_id = %s", (dept_id,))
         days_db = db_query("SELECT day_name FROM Day ORDER BY day_id")
         slots_db = db_query("SELECT slot_name FROM TimeSlot ORDER BY slot_order")
@@ -134,13 +207,12 @@ def generate_timetable_api():
             "sections": [
                 {"id": s['section_id'], "name": s['section_name']} for s in sections_db
             ],
-            # UPDATED: Pass the full course data including 'slots_per_week' - THIS ALSO FIXES YOUR KEYERROR
             "courses": [
                 {
                     "id": c['course_id'], 
                     "code": c['course_code'], 
                     "available_lecturers": c['available_lecturers'],
-                    "slots_per_week": c['slots_per_week'] # Pass new value
+                    "slots_per_week": c['slots_per_week']
                 } for c in courses_db
             ],
             "days": [d['day_name'] for d in days_db],
@@ -165,13 +237,14 @@ def generate_timetable_api():
 
 
 # =============================================================================
-# DATA MANAGEMENT API (CRUD)
+# DATA MANAGEMENT API (CRUD - NOW PROTECTED)
 # =============================================================================
 
 # ---
 # CREATE (Add)
 # ---
 @app.route('/api/add-data', methods=['POST'])
+@api_login_required
 def add_data_api():
     try:
         data = request.get_json()
@@ -180,7 +253,6 @@ def add_data_api():
         if data_type == 'department':
             db_query("INSERT INTO Department (dept_name) VALUES (%s)", (data['name'],), fetch_all=False)
         elif data_type == 'course':
-            # UPDATED: Pass 'slots_per_week' to stored procedure
             db_query("CALL sp_add_course(%s, %s, %s, %s, %s)", 
                      (data['code'], data['name'], data['dept_name'], data['lecturers'], data['slots_per_week']), 
                      fetch_all=False)
@@ -208,13 +280,13 @@ def add_data_api():
 # READ (Get specific item for editing)
 # ---
 @app.route('/api/get-data/<string:data_type>/<int:id>', methods=['GET'])
+@api_login_required
 def get_data_api(data_type, id):
     try:
         data = None
         if data_type == 'department':
             data = db_query("SELECT * FROM Department WHERE dept_id = %s", (id,), fetch_all=False)
         elif data_type == 'course':
-            # UPDATED: SELECT * automatically fetches the new column
             data = db_query("SELECT * FROM Course WHERE course_id = %s", (id,), fetch_all=False)
         elif data_type == 'section':
             data = db_query("SELECT * FROM Section WHERE section_id = %s", (id,), fetch_all=False)
@@ -235,6 +307,7 @@ def get_data_api(data_type, id):
 # UPDATE
 # ---
 @app.route('/api/update-data', methods=['POST'])
+@api_login_required
 def update_data_api():
     try:
         data = request.get_json()
@@ -245,7 +318,6 @@ def update_data_api():
             db_query("UPDATE Department SET dept_name = %s WHERE dept_id = %s", 
                      (data['name'], item_id), fetch_all=False)
         elif data_type == 'course':
-            # UPDATED: Add 'slots_per_week' to the update
             db_query("UPDATE Course SET course_code = %s, course_name = %s, available_lecturers = %s, dept_id = %s, slots_per_week = %s WHERE course_id = %s",
                      (data['code'], data['name'], data['lecturers'], data['dept_id'], data['slots_per_week'], item_id), fetch_all=False)
         elif data_type == 'section':
@@ -271,17 +343,16 @@ def update_data_api():
 # DELETE
 # ---
 @app.route('/api/delete-data', methods=['POST'])
+@api_login_required
 def delete_data_api():
     try:
         data = request.get_json()
         data_type = data.get('type')
         item_id = data.get('id')
 
-        # Simple delete logic for all types
         table_name = data_type.capitalize()
         id_column = f"{data_type}_id"
         
-        # Handle 'timeslot' table name mismatch
         if data_type == 'slot':
             table_name = 'TimeSlot'
             id_column = 'slot_id'

@@ -5,9 +5,13 @@
     <title>Data Entry</title>
     <style>
         body { font-family: Arial, sans-serif; margin: 20px; background: #fdfdfd; }
-        nav { margin-bottom: 20px; background: #eee; padding: 10px; border-radius: 5px; }
-        a { margin-right: 20px; text-decoration: none; color: #007bff; }
-        a:hover { text-decoration: underline; }
+        /* --- NEW: Style for nav bar --- */
+        nav { display: flex; justify-content: space-between; align-items: center; background: #eee; padding: 10px; border-radius: 5px; margin-bottom: 20px;}
+        nav a { margin-right: 20px; text-decoration: none; color: #007bff; }
+        nav a:hover { text-decoration: underline; }
+        nav .user-info { font-size: 0.9em; color: #333; }
+        nav .user-info a { margin-left: 10px; color: #dc3545; }
+        /* --- End new style --- */
         
         .grid-container {
             display: grid;
@@ -90,11 +94,19 @@
 </head>
 <body>
     <h1>Data Entry</h1>
-    <nav>
-        <a href="/">Generate Timetable</a>
-        <a href="/data-entry">Add Data (Courses, Sections, etc.)</a>
-    </nav>
 
+    <nav>
+        <div>
+            <a href="/">Generate Timetable</a>
+            <a href="/data-entry">Add Data (Courses, Sections, etc.)</a>
+        </div>
+        <div class="user-info">
+            {% if session.logged_in %}
+                Welcome, <strong>{{ session.username }}</strong>!
+                <a href="/logout">Logout</a>
+            {% endif %}
+        </div>
+    </nav>
     <div id="message"></div>
 
     <div class="grid-container">
@@ -265,7 +277,7 @@
             <span class="modal-close">&times;</span>
             <h3>Edit Item</h3>
             <form id="edit-form">
-                </form>
+            </form>
         </div>
     </div>
 
@@ -280,6 +292,13 @@
             messageDiv.textContent = message;
             messageDiv.className = isError ? 'msg-error' : 'msg-success';
             messageDiv.style.display = 'block';
+            
+            // --- NEW: Check for unauthorized error ---
+            if (isError && message.includes("Unauthorized")) {
+                 setTimeout(() => window.location.href = '/login', 2000);
+                 return; // Don't reload
+            }
+            
             setTimeout(() => {
                 messageDiv.style.display = 'none';
                 if (!isError) {
@@ -345,7 +364,6 @@
                     formHtml += `<label>Code: <input type="text" id="edit-course-code" value="${item.course_code}" required></label>`;
                     formHtml += `<label>Name: <input type="text" id="edit-course-name" value="${item.course_name}" required></label>`;
                     formHtml += `<label>Lecturers: <input type="number" id="edit-course-lecturers" value="${item.available_lecturers}" required></label>`;
-                    // UPDATED FIELD IN MODAL
                     formHtml += `<label>Slots per Week: <input type="number" id="edit-course-slots" value="${item.slots_per_week}" required></label>`;
                     formHtml += `<label>Department: <select id="edit-course-dept" required>`;
                     
@@ -399,7 +417,6 @@
                     payload.name = document.getElementById('edit-course-name').value;
                     payload.lecturers = document.getElementById('edit-course-lecturers').value;
                     payload.dept_id = document.getElementById('edit-course-dept').value;
-                    // UPDATED FIELD IN PAYLOAD
                     payload.slots_per_week = document.getElementById('edit-course-slots').value;
                 }
                 else if (type === 'section') {
@@ -445,7 +462,6 @@
             code: document.getElementById('course-code').value,
             name: document.getElementById('course-name').value,
             lecturers: document.getElementById('course-lecturers').value,
-            // UPDATED
             slots_per_week: document.getElementById('course-slots').value,
             dept_name: document.getElementById('course-dept').value
         }));
